@@ -42,6 +42,7 @@ import { sha256 } from '../common/hash';
 import { FactoryLock } from './factory-lock.service';
 import { ReportService } from './report.service';
 import { TaskState } from './task-state.service';
+import { TERMINAL } from './workflow';
 
 interface Ctx {
   task: Task; repo: Repository; abort: AbortController;
@@ -53,6 +54,8 @@ interface Ctx {
   agentLog: AgentLogEntry[]; agentSystem?: string; checklist?: ChecklistItem[]; segmentsDone?: boolean;
   /** the stage whose budget ran out (so it is reported as a timeout, not as a user cancellation) */
   timedOut?: string;
+  /** the DB says the task is no longer active (e.g. marked FAILED by startup recovery): stop and never publish */
+  externallyStopped?: boolean;
 }
 type Log = (message: string, data?: unknown) => Promise<void>;
 
@@ -89,6 +92,7 @@ export class Coordinator {
     this.running.set(task.id, ctx);
     const log = (stage?: string): Log => (m, d) => this.state.log(task.id, task.repoId, stage, m, 'info', d);
     let outcome: { status: 'COMPLETED' | 'FAILED' | 'CANCELLED'; error: string | null } = { status: 'COMPLETED', error: null };
+    const watchdog = setInterval(() => { void this.stopIfInactive(ctx); }, 3000);
     try {
       await this.state.setStatus(task.id, 'RUNNING');
       await this.pipeline(ctx);
@@ -96,10 +100,11 @@ export class Coordinator {
       outcome = (e instanceof TaskCancelled || ctx.abort.signal.aborted) && !ctx.timedOut ? { status: 'CANCELLED', error: 'Task cancelled by user' } : { status: 'FAILED', error: e?.message ?? String(e) };
       await this.markInFlightStagesFailed(ctx, outcome.status as 'FAILED' | 'CANCELLED', outcome.error!).catch(() => undefined);
     } finally {
+      clearInterval(watchdog);
       // Order matters: the terminal status must be the LAST thing observers see — worktree gone and report built first, lock released after.
       await this.cleanup(ctx).catch((e) => log()(`Worktree cleanup problem: ${e.message}`));
       try { await this.reports.build(task.id, outcome); await this.state.log(task.id, task.repoId, undefined, 'Execution report generated'); } catch (e: any) { await this.state.log(task.id, task.repoId, undefined, `Report generation failed: ${e.message}`, 'error'); }
-      try { await this.state.setStatus(task.id, outcome.status, { error: outcome.error, currentStage: null }); } catch (e: any) { console.error('final status', e); }
+      if (!ctx.externallyStopped) { try { await this.state.setStatus(task.id, outcome.status, { error: outcome.error, currentStage: null }); } catch (e: any) { console.error('final status', e); } }
       this.running.delete(task.id);
       await this.lock.release(task.id);
     }
@@ -406,6 +411,7 @@ export class Coordinator {
       await log('All publish gates satisfied (tests, review, approvals)');
       if (this.cfg.EVIDENCE_FILES) try { await this.docs.write(root, task.id, ctx.agentLog, { systemPrompt: ctx.agentSystem, checklist: ctx.checklist, changed: await this.git.changedInIndexOrTree(root) }); await log('Wrote FACTORY.md and factory-logs/ into the commit'); } catch (e: any) { await log(`Could not write FACTORY.md/factory-logs: ${String(e.message).slice(0, 200)}`); }
       await this.git.run(root, ['add', '-A', '--', '.', ':(exclude)node_modules']);
+      if (await this.stopIfInactive(ctx)) throw new TaskCancelled();
       const message = a.commitMessage?.() ?? await this.publisher.commitMessage({ requirement: task.requirement, plan, requirements, diffStat: await this.git.diffStat(root, ctx.baseSha!), taskId: task.id });
       this.checkCancel(ctx);
       const r = await this.publisher.publish({ repo: await freshRepo(), branchName: ctx.branchName, worktree: root, branch: ctx.branch!, baseSha: ctx.baseSha!, message });
@@ -720,6 +726,22 @@ export class Coordinator {
   }
 
   // ------------------------------------------------------------------------------------------------ helpers
+
+  /** Aborts the run when the DB no longer shows the task as active. Returns true when stopped. */
+  private async stopIfInactive(ctx: Ctx): Promise<boolean> {
+    if (ctx.externallyStopped) return true;
+    try {
+      const t = await this.prisma.task.findUnique({ where: { id: ctx.task.id }, select: { status: true } });
+      if (t && TERMINAL.includes(t.status as any)) {
+        ctx.externallyStopped = true;
+        console.warn(`Task ${ctx.task.id} is ${t.status} in the database but still running here; stopping it`);
+        ctx.abort.abort();
+        await this.approvals.cancelPending(ctx.task.id).catch(() => undefined);
+        return true;
+      }
+    } catch { /* transient DB error: try again next tick */ }
+    return false;
+  }
 
   private checkCancel(ctx: Ctx) { if (ctx.abort.signal.aborted) throw new TaskCancelled(); }
 

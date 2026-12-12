@@ -180,6 +180,19 @@ describe('Orchestration (real git, real DB, real test processes, scripted model)
     await t.pendingApproval(q1.id); await t.runner.cancel(q1.id); await t.waitFor(q1.id, t.terminal);
   });
 
+  it('zombie guard: a task marked FAILED in the DB while running stops and never publishes', async () => {
+    const f = await fixture('zombie');
+    t.llm.handlers['impact'] = () => ({ riskLevel: 'high', destructiveDatabaseOperation: true });
+    const before = git(f.remote!, 'rev-parse', 'main');
+    const task = await t.runner.submit(f.repo.id, 'Set the flag to ok');
+    await t.pendingApproval(task.id);
+    await t.prisma.task.update({ where: { id: task.id }, data: { status: 'FAILED', error: 'marked failed by recovery', endedAt: new Date() } });
+    await t.lockFree();
+    expect((await t.prisma.task.findUniqueOrThrow({ where: { id: task.id } })).status).toBe('FAILED');
+    expect(git(f.remote!, 'rev-parse', 'main')).toBe(before);
+    expect(worktrees()).not.toContain(task.id);
+  });
+
   it('external git changes are detected at repo sync and context is reconciled by hash (only what changed)', async () => {
     const f = await fixture('external');
     const first = await t.runner.submit(f.repo.id, 'Set the flag to ok');
