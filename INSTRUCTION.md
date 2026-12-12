@@ -62,6 +62,8 @@ After the tests pass, if frontend files changed, it also starts the app with its
 
 Purely additive database migrations are approved by the factory and recorded as a decision; anything destructive asks you.
 
+**Guards around a task:** a task that the database no longer shows as active (for example marked failed by startup recovery) is stopped by a watchdog and re-checked right before it commits, so a stale run can never publish. Untracked scratch files the agent created for debugging (`debug-*`, `tmp*`, `*.bak`) are removed unless something references them.
+
 **If a task dies,** its unfinished work is saved as a patch under `<FACTORY_WORKDIR>/recovered/<taskId>.patch`. Resume it by submitting the requirement prefixed with `[[resume:<taskId>]]` on its own line.
 
 **Reasoning models:** a model that thinks before answering can spend its whole token budget thinking and return nothing. Set `LLM_EXTRA_BODY` (and `LLM_STRUCTURED_EXTRA_BODY`) to switch thinking off where the provider supports it, for example `{"reasoning":{"enabled":false}}` on OpenRouter.
