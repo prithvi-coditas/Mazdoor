@@ -626,6 +626,7 @@ export class Coordinator {
         if (tracked) await this.git.run(root, ['checkout', '--', f]); else fs.rmSync(resolveInside(root, f), { force: true });
         await log(`Removed ${f}: secrets/credential files are never part of a change`);
       }
+      await this.sweepScratch(root, log);   // the agent's throw-away debug scripts must not be committed
       const changed = await this.git.changedInIndexOrTree(root);
       if (!changed.length) throw new Error(`The agent made no changes: ${lastSummary || 'no explanation given'}`);
       if (res.denials.length) await log(`The agent tried ${res.denials.length} command(s) that are not permitted here and were refused: ${[...new Set(res.denials.map((d) => d.tool))].join(', ')}`);
@@ -726,6 +727,27 @@ export class Coordinator {
   }
 
   // ------------------------------------------------------------------------------------------------ helpers
+
+  /**
+   * Removes files the agent created only to debug (debug-*.ts, tmp*.js, scratch*.py, *.bak ...) when nothing else references them.
+   * Only UNTRACKED files are considered, test files (*.test.*, *.spec.*) are never touched, and a file that another file mentions by name is kept.
+   */
+  private async sweepScratch(root: string, log: Log) {
+    try {
+      const SCRATCH = /(^|\/)(debug|scratch|tmp|temp|playground)[-_.\w]*\.(ts|tsx|js|jsx|mjs|cjs|py|sh|sql|txt)$|\.(bak|orig|rej)$|(^|\/)\.DS_Store$/i;
+      const TESTY = /\.(test|spec)\.[a-z0-9]+$/i;
+      const untracked = String((await this.git.run(root, ['ls-files', '--others', '--exclude-standard'])).stdout).split('\n').filter(Boolean);
+      for (const f of untracked) {
+        if (!SCRATCH.test(f) || TESTY.test(f) || /(^|\/)(factory-logs|node_modules)\//.test(f)) continue;
+        const alwaysJunk = /\.(bak|orig|rej)$|(^|\/)\.DS_Store$/i.test(f);   // editor/merge leftovers are never part of a change
+        const base = path.basename(f).replace(/\.[^.]+$/, '');
+        const hits = alwaysJunk ? [] : String((await this.git.run(root, ['grep', '-l', '-F', '--untracked', '-e', base, '--', '.'])).stdout).split('\n').filter((x) => x && x !== f);
+        if (hits.length) continue;   // something refers to it: it is part of the change
+        fs.rmSync(resolveInside(root, f), { force: true });
+        await log(`Removed scratch file ${f}: it was created for debugging and nothing uses it`);
+      }
+    } catch { /* best effort: never blocks a task */ }
+  }
 
   /** Aborts the run when the DB no longer shows the task as active. Returns true when stopped. */
   private async stopIfInactive(ctx: Ctx): Promise<boolean> {

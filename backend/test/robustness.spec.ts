@@ -72,3 +72,25 @@ describe('purely additive database changes are decided by the factory; anything 
     } finally { await t.close(); r.cleanup(); }
   });
 });
+
+describe('scratch files the agent leaves behind are not committed', () => {
+  it('an unreferenced debug script is removed; a file that other code uses, and real tests, are kept', async () => {
+    const t = await makeApp(); const r = makeOrchRepo('scratch1', { remote: true });
+    try {
+      t.llm.reset(); t.agent.reset();
+      t.agent.handler = (): any => ({ files: {
+        'src/flag.ts': "import './debug-panel';\nexport const FLAG = 'ok';\n", 'src/debug-panel.ts': 'export const panel = 1;\n',          // referenced by flag.ts: part of the change
+        'tmp-check.js': "console.log('scratch');\n", 'src/scratch_notes.txt': 'notes\n', 'notes.bak': 'old\n',                                // not referenced: scratch
+        'test/tmp-values.test.js': "require('assert').ok(true);\n",                                                                       // a real test: never removed
+      }, text: 'Done.\nCOMMIT: feat: flag' });
+      const repo = await t.register(r.dir, `scratch-${Date.now()}`);
+      const done = await t.waitFor((await t.runner.submit(repo.id, 'Set the flag to ok')).id, t.terminal);
+      expect(done.status).toBe('COMPLETED');
+      const names = require('child_process').execFileSync('git', ['show', '--name-only', '--format=', done.workBranch!], { cwd: r.remote, encoding: 'utf8' }).split('\n');
+      for (const kept of ['src/flag.ts', 'src/debug-panel.ts', 'test/tmp-values.test.js']) expect(names).toContain(kept);
+      for (const gone of ['tmp-check.js', 'src/scratch_notes.txt', 'notes.bak']) expect(names).not.toContain(gone);
+      expect((await t.events(done.id)).filter((e) => /^Removed scratch file/.test(e.message))).toHaveLength(3);
+    } finally { await t.close(); r.cleanup(); }
+  });
+});
+
