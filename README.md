@@ -108,7 +108,7 @@ conflict, or a resolution that still has markers stops that branch without pushi
 (used by the tests) but the UI offers URL cloning only.
 
 ## Tests
-`cd backend && npm test` (one Jest process per spec file) — about 200 tests in 32 spec files against a dedicated `factory_test` database (truncated each run), **real pgvector and the real local embedding model**, real git repos/remotes and
+`cd backend && npm test` (one Jest process per spec file) — 227 tests in 32 spec files against a dedicated `factory_test` database (truncated each run), **real pgvector and the real local embedding model**, real git repos/remotes and
 real test processes. The *LLM* is a clearly-labelled scripted double (`test/support/scripted-llm.ts`); embeddings are never faked — failures
 are injected by wrapping the real provider (`FlakyEmbedder`). Covered: lazy first indexing, embedding reuse,
 modified/added/deleted/renamed symbols, line shifts, unrelated changes, push-triggered sync, embedding failure + restart recovery,
