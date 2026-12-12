@@ -48,6 +48,7 @@
     ],
     "rootDir": ".",
     "testRegex": "test/.*\\.spec\\.ts$",
+    "testPathIgnorePatterns": ["/node_modules/", "/\\.data/", "/dist/"],
     "transform": {
       "^.+\\.ts$": [
         "ts-jest",

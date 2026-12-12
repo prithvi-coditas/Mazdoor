@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { packageDirsOf } from '../common/workspace';
 import { linkNodeModules } from '../common/workspace';
 import * as path from 'path';
 import { Inject, Injectable } from '@nestjs/common';
@@ -71,7 +72,17 @@ export class TesterAgent {
     const newTests = input.changedFiles.filter((f) => isTestFile(f) && fs.existsSync(path.join(worktree, f))).slice(0, 8);
     const mainTest = checks.find((c) => c.name === 'test');
     if (testPlan && newTests.length && mainTest?.status === 'passed') {
-      const r = await execFileSafe('npm', [...testPlan.args.filter((a) => a !== '--'), '--', ...newTests], { cwd: worktree, timeoutMs: this.cfg.TEST_TIMEOUT_MS, env, signal: input.signal });
+      // In a workspace repo the root test script (e.g. `pnpm -r test`) hands a path to EVERY app, where it matches nothing. Run each new test in the app that owns it.
+      const owner = (f: string) => packageDirsOf(worktree).filter((d) => d !== '.' && f.startsWith(`${d}/`)).sort((a, b) => b.length - a.length)[0] ?? '.';
+      const groups = new Map<string, string[]>();
+      for (const f of newTests) { const d = owner(f); (groups.get(d) ?? groups.set(d, []).get(d)!).push(d === '.' ? f : f.slice(d.length + 1)); }
+      const parts: Array<Awaited<ReturnType<typeof execFileSafe>>> = [];
+      for (const [d, files] of [...groups].slice(0, 3)) {
+        const cwd = d === '.' ? worktree : path.join(worktree, d);
+        const hasOwnTest = d === '.' || !!JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8') || '{}').scripts?.test;
+        parts.push(await execFileSafe('npm', [...testPlan.args.filter((a) => a !== '--'), '--', ...(hasOwnTest ? files : (d === '.' ? files : files.map((x) => `${d}/${x}`)))], { cwd: hasOwnTest ? cwd : worktree, timeoutMs: this.cfg.TEST_TIMEOUT_MS, env, signal: input.signal }));
+      }
+      const r = { code: parts.find((x) => x.code !== 0)?.code ?? 0, stdout: parts.map((x) => x.stdout).join('\n'), stderr: parts.map((x) => x.stderr).join('\n'), durationMs: parts.reduce((s, x) => s + x.durationMs, 0), timedOut: parts.some((x) => x.timedOut) };
       const out = (r.stdout + '\n' + r.stderr).trim().replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
       const notRun = reportsNoTestsRan(out);
       const mentioned = newTests.some((f) => out.includes(path.basename(f)) || out.includes(path.basename(f).replace(/\.[^.]+$/, '')));

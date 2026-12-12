@@ -46,3 +46,18 @@ describe('OpenAI-compatible provider', () => {
     expect(() => createProvider(loadConfig({ ...process.env, LLM_PROVIDER: 'openai-compatible', LLM_BASE_URL: 'http://x', LLM_MODEL: '' } as any))).toThrow(/LLM_MODEL/);
   });
 });
+
+describe('structured calls can switch a reasoning model\'s thinking off (without touching the agent loop)', () => {
+  it('LLM_STRUCTURED_EXTRA_BODY is sent with complete() but not with agent chat requests', async () => {
+    const { OpenAiCompatibleProvider } = require('../src/llm/openai-compatible.provider'); const { OpenAiChatClient } = require('../src/llm/openai-chat.client');
+    const { startFakeOpenAi } = require('./support/fake-openai'); const { loadConfig } = require('../src/config/config');
+    const srv = await startFakeOpenAi(() => ({ content: '{"ok":true}' }));
+    try {
+      const cfg = loadConfig({ ...process.env, LLM_PROVIDER: 'openai-compatible', LLM_BASE_URL: srv.url, LLM_MODEL: 'm', LLM_STRUCTURED_EXTRA_BODY: '{"reasoning":{"enabled":false}}' } as any);
+      await new OpenAiCompatibleProvider(cfg).complete({ system: 's', prompt: 'Return JSON {"ok":true}', purpose: 'reviewer', maxTokens: 100 } as any);
+      expect(srv.requests[0].reasoning).toEqual({ enabled: false });
+      await new OpenAiChatClient(cfg).chat({ messages: [{ role: 'user', content: 'hi' }] });
+      expect(srv.requests[1].reasoning).toBeUndefined();                                   // the coding agent keeps its thinking
+    } finally { await srv.close(); }
+  });
+});

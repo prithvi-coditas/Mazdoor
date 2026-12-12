@@ -52,6 +52,28 @@ Before any model is called it installs dependencies (pnpm is provided through co
 
 After the tests pass, if frontend files changed, it also starts the app with its own `dev` script, opens it in a real browser (Chromium via Playwright), visits the home page, the routes found in the changed files and a few linked pages, and saves screenshots under `factory-logs/`. An uncaught page error or an HTTP 5xx sends the agent back to fix it; anything that cannot be started is skipped, never failed. One-time setup: `cd backend && npx playwright install chromium`.
 
+## How a task flows (current)
+
+1. **Setup (no model):** sync the repository, pick the Node version, provide pnpm, install dependencies, create and reset the app's database, write the app's `.env`, and run the baseline typecheck/tests.
+2. **Checklist (one small model call):** the requirement becomes a list of deliverables (backend, db, ui, tests, docs, exact texts).
+3. **Segments:** a checklist with both backend and UI items is built in two segments inside ONE work area (data and backend first, then UI). Each segment runs in a fresh agent session with a handoff built from the files, and has its own **finish gate**: the agent's "done" is refused until each deliverable has evidence in the change. Tests that cannot fail (a literal asserted against itself, `>= 0`, early returns, skipped) are rejected before the tester runs.
+4. **Checks:** tester (typecheck, tests, build, the new tests in the app that owns them), a real-browser smoke check when frontend files changed, then an independent review (large diffs are reviewed in parts; an unmet requirement always blocks).
+5. **Publish:** one commit with `FACTORY.md` and `factory-logs/`, pushed to the tracked branch (`PUBLISH_MODE=direct`) or a new branch.
+
+Purely additive database migrations are approved by the factory and recorded as a decision; anything destructive asks you.
+
+**If a task dies,** its unfinished work is saved as a patch under `<FACTORY_WORKDIR>/recovered/<taskId>.patch`. Resume it by submitting the requirement prefixed with `[[resume:<taskId>]]` on its own line.
+
+**Reasoning models:** a model that thinks before answering can spend its whole token budget thinking and return nothing. Set `LLM_EXTRA_BODY` (and `LLM_STRUCTURED_EXTRA_BODY`) to switch thinking off where the provider supports it, for example `{"reasoning":{"enabled":false}}` on OpenRouter.
+
+**Pre-warm a repository** (installs, resets the database, runs the baseline checks and a push dry-run; no model calls): `cd backend && npx ts-node --transpile-only scripts/prepare-repo.ts <repo id or name> [--browser]`.
+
+## Known limits
+
+- **Correctness is not verified independently.** The factory proves that a change builds, is complete against its checklist, has real tests, and was reviewed. It does not run the finished feature against the requirement's own rules. A small model can produce a feature that passes every check and is still wrong (a planner that places almost nothing, a label in the wrong format). The next step is an acceptance step written from the requirement alone, run against seed data and in the browser.
+- The reviewer is the same model as the coder, so it shares its blind spots.
+- One task at a time per factory.
+
 ## Tests
 
 ```bash

@@ -44,6 +44,7 @@ export function installDefaults(llm: ScriptedLlm) {
   llm.handlers['planner'] = () => ({ summary: 'Set the flag to ok', files: [{ path: 'src/flag.ts', action: 'modify', reason: 'holds the flag', symbols: ['FLAG'] }], apiChanges: [], tests: [], sequence: ['edit src/flag.ts'], newDependencies: [] });
   llm.handlers['impact'] = () => ({ riskLevel: 'low', rationale: 'trivial' });
   llm.handlers['tester.acceptance'] = () => ({ criteria: [{ criterion: 'FLAG equals ok', status: 'met', evidence: 'check passed' }] });
+  llm.handlers['checklist'] = () => ({ items: [{ title: 'Implement the change', kind: 'backend', literals: [] }] });
   llm.handlers['reviewer'] = () => ({ verdict: 'approve', summary: 'looks fine', issues: [], checks: { requirementCompliance: 'pass' } });
   llm.handlers['publisher.message'] = () => ({ subject: 'feat: set flag to ok', body: 'Sets FLAG to ok.' });
   llm.handlers['coder.*'] = () => ({ summary: 'set flag', edits: [{ path: 'src/flag.ts', action: 'write', content: "export const FLAG = 'ok';\n" }] });

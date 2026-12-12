@@ -42,3 +42,12 @@ describe('only functionality-breaking findings block', () => {
     for (const c of ['breaks_functionality', 'security', 'data_loss', 'unmet_requirement']) expect(isBlockingIssue({ severity: 'major', category: c })).toBe(true);
   });
 });
+
+describe('an unmet requirement always blocks (a small model labels real misses as "minor")', () => {
+  it('unmet_requirement blocks at any severity; other categories still need major/blocker; style and maintainability never block', () => {
+    for (const severity of ['minor', 'major', 'blocker']) expect(isBlockingIssue({ severity, category: 'unmet_requirement' })).toBe(true);
+    expect(isBlockingIssue({ severity: 'minor', category: 'breaks_functionality' })).toBe(false);
+    expect(isBlockingIssue({ severity: 'major', category: 'breaks_functionality' })).toBe(true);
+    expect(isBlockingIssue({ severity: 'blocker', category: 'style' })).toBe(false); expect(isBlockingIssue({ severity: 'major', category: 'maintainability' })).toBe(false);
+  });
+});

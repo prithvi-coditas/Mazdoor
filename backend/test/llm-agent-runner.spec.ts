@@ -48,7 +48,7 @@ describe('LlmToolAgentRunner (any OpenAI-style model)', () => {
 
   it('search, list and multi-part reads work and are bounded', async () => {
     const { repo, srv, runner } = await setup((_b, n) => [
-      { calls: [{ name: 'grep', args: { pattern: 'FLAG' } }, { name: 'list_files', args: { path: 'src' } }, { name: 'read_file', args: { path: 'src/big.txt', start_line: 1, end_line: 3 } }] }, { content: 'ok' },
+      { calls: [{ name: 'grep', args: { pattern: 'FLAG' } }, { name: 'list_files', args: { path: 'src' } }, { name: 'read_file', args: { path: 'src/big.txt', start_line: 1, end_line: 3 } }] }, { content: 'ok\nCOMMIT: chore: look around' },
     ][n - 1]);
     fs.writeFileSync(path.join(repo.dir, 'src/big.txt'), Array.from({ length: 900 }, (_, i) => `line ${i + 1}`).join('\n'));
     await runner.run(input(repo.dir, 'look around'));
@@ -148,3 +148,130 @@ describe('runner selection and helpers', () => {
     expect(splitCommand(`npm run test -- "src/a b.spec.ts"`)).toEqual(['npm', 'run', 'test', '--', 'src/a b.spec.ts']); expect(splitCommand(`npm "test`)).toBeNull();
   });
 });
+
+describe('exploration is bounded (a model that only reads never delivers)', () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
+  it('after the read budget, reads are refused with an instruction to write; the first edit lifts the limit', async () => {
+    const repo = makeOrchRepo('budget', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => [
+      { calls: [{ name: 'read_file', args: { path: 'src/flag.ts' } }] }, { calls: [{ name: 'read_file', args: { path: 'src/app.ts' } }] },
+      { calls: [{ name: 'read_file', args: { path: 'package.json' } }] },            // 3rd read: over the budget of 2
+      { calls: [{ name: 'edit_file', args: FLAG_OK }] },
+      { calls: [{ name: 'read_file', args: { path: 'src/flag.ts' } }] },            // allowed again after the first edit
+      { content: 'Done.\nCOMMIT: feat(flag): ok' },
+    ][n - 1]);
+    cleanups.push(repo.cleanup, srv.close);
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url, { AGENT_READ_BUDGET: '3' } as any)).run(input(repo.dir, 'Set the flag to ok'));
+    expect(r.isError).toBe(false); expect(fs.readFileSync(path.join(repo.dir, 'src/flag.ts'), 'utf8')).toBe("export const FLAG = 'ok';\n");
+  });
+
+  it('refuses the read that exceeds the budget and tells the model to write', async () => {
+    const repo = makeOrchRepo('budget2', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => [
+      { calls: [{ name: 'read_file', args: { path: 'src/flag.ts' } }] }, { calls: [{ name: 'read_file', args: { path: 'src/app.ts' } }] },
+      { calls: [{ name: 'read_file', args: { path: 'package.json' } }] }, { calls: [{ name: 'read_file', args: { path: 'test/check.js' } }] },   // 4th read, budget is 3
+      { calls: [{ name: 'edit_file', args: FLAG_OK }] }, { content: 'Done.\nCOMMIT: feat(flag): ok' },
+    ][n - 1]);
+    cleanups.push(repo.cleanup, srv.close);
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url, { AGENT_READ_BUDGET: '3' } as any)).run(input(repo.dir, 'Set the flag to ok'));
+    const refused = srv.requests.flatMap((b: any) => toolResults(b)).filter((t: string) => /^Refused: you have already used 3 read/.test(t));
+    expect(refused.length).toBeGreaterThan(0); expect(refused[0]).toMatch(/Write the next file NOW/);
+    expect(r.denials.some((d) => /read budget/.test(d.input))).toBe(true);
+    expect(fs.readFileSync(path.join(repo.dir, 'src/flag.ts'), 'utf8')).toBe("export const FLAG = 'ok';\n");   // and it then wrote
+  });
+});
+
+describe('a model that announces work instead of doing it', () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
+  it('text without a tool call, before anything was written, is pushed back; the model then writes and the run succeeds', async () => {
+    const repo = makeOrchRepo('announce', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => [
+      { calls: [{ name: 'read_file', args: { path: 'src/flag.ts' } }] },
+      { content: "Now I'll write the code. Starting with the flag." },                       // announces, no tool call
+      { calls: [{ name: 'edit_file', args: FLAG_OK }] },
+      { content: 'Set the flag.\nCOMMIT: feat(flag): ok' },
+    ][n - 1]);
+    cleanups.push(repo.cleanup, srv.close);
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url)).run(input(repo.dir, 'Set the flag to ok'));
+    expect(r.isError).toBe(false); expect(r.resultText).toMatch(/COMMIT:/);
+    expect(fs.readFileSync(path.join(repo.dir, 'src/flag.ts'), 'utf8')).toBe("export const FLAG = 'ok';\n");
+    expect(srv.requests[2].messages.some((m: any) => m.role === 'user' && /not changed any file in this step/.test(m.content))).toBe(true);
+  });
+  it('gives up after a few pushes if the model never writes (no endless loop)', async () => {
+    const repo = makeOrchRepo('announce2', { remote: false });
+    const srv = await startFakeOpenAi(() => ({ content: "I will write it now." }));
+    cleanups.push(repo.cleanup, srv.close);
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url)).run(input(repo.dir, 'Set the flag to ok'));
+    expect(r.turns).toBe(5);   // the first reply + 4 pushes, then the text is accepted as the final answer
+  });
+});
+
+describe('correction cycles (resumed sessions)', () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
+  it('a resumed run that reads and then declares itself done WITHOUT editing is pushed back until it edits', async () => {
+    const repo = makeOrchRepo('resume', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => [
+      { content: 'Looks fine to me.\nCOMMIT: chore: nothing' },                                  // first run (fresh): accepted as a plain answer? no edit, but it has a COMMIT line...
+      { calls: [{ name: 'read_file', args: { path: 'src/flag.ts' } }] },
+      { content: 'I reviewed it; no change is needed.\nCOMMIT: chore: nothing' },                // resumed correction run: must NOT be accepted
+      { calls: [{ name: 'edit_file', args: FLAG_OK }] },
+      { content: 'Fixed.\nCOMMIT: fix(flag): ok' },
+    ][n - 1]);
+    cleanups.push(repo.cleanup, srv.close);
+    const runner = new LlmToolAgentRunner(cfgFor(srv.url));
+    const first = await runner.run(input(repo.dir, 'first'));
+    const second = await runner.run(input(repo.dir, 'The checks fail: add the missing change.', { resumeSessionId: first.sessionId, expectChanges: true }));
+    expect(fs.readFileSync(path.join(repo.dir, 'src/flag.ts'), 'utf8')).toBe("export const FLAG = 'ok';\n"); expect(second.resultText).toMatch(/Fixed/);
+    expect(srv.requests[3].messages.some((m: any) => m.role === 'user' && /not changed any file in this step/.test(m.content))).toBe(true);
+  });
+});
+
+describe('finish gate in the agent loop', () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
+  it('a "done" reply is refused while deliverables are missing, in the SAME session; the model then completes them and finishes', async () => {
+    const repo = makeOrchRepo('gate', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => [
+      { calls: [{ name: 'edit_file', args: FLAG_OK }] },
+      { content: 'Done.\nCOMMIT: feat: flag' },                                                        // too early: the test file does not exist yet
+      { calls: [{ name: 'write_file', args: { path: 'test/flag.test.js', content: "require('assert').ok(true);\n" } }] },
+      { content: 'Now done.\nCOMMIT: feat: flag + test' },
+    ][n - 1]);
+    cleanups.push(repo.cleanup, srv.close);
+    let asked = 0;
+    const gate = async () => { asked++; return fs.existsSync(path.join(repo.dir, 'test/flag.test.js')) ? [] : ['[tests] Tests — no test file was added or changed']; };
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url)).run(input(repo.dir, 'Set the flag', { finishGate: gate }));
+    expect(r.isError).toBe(false); expect(r.resultText).toMatch(/Now done/); expect(asked).toBe(2);
+    expect(fs.existsSync(path.join(repo.dir, 'test/flag.test.js'))).toBe(true);
+    expect(srv.requests[2].messages.some((m: any) => m.role === 'user' && /NOT done yet[\s\S]*\[tests\] Tests/.test(m.content))).toBe(true);
+    expect(r.trace!.some((t) => /finish-gate => 1 missing/.test(t))).toBe(true);
+  });
+  it('is bounded: after FINISH_GATE_MAX pushes the final reply is accepted (the tester and reviewer still judge it)', async () => {
+    const repo = makeOrchRepo('gate2', { remote: false });
+    const srv = await startFakeOpenAi((_b, n) => (n === 1 ? { calls: [{ name: 'edit_file', args: FLAG_OK }] } : { content: 'Done.\nCOMMIT: feat: flag' }));
+    cleanups.push(repo.cleanup, srv.close);
+    const r = await new LlmToolAgentRunner(cfgFor(srv.url, { FINISH_GATE_MAX: '2' } as any)).run(input(repo.dir, 'Set the flag', { finishGate: async () => ['[ui] never satisfiable'] }));
+    expect(r.turns).toBe(4);   // edit + 3 final replies (2 refused, the 3rd accepted)
+    expect(r.isError).toBe(false);
+  });
+});
+
+describe('polishing guard', () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
+  it('a file edited many times gets a factory note telling the model to stop polishing', async () => {
+    const repo = makeOrchRepo('polish', { remote: false });
+    const edit = (n: number) => ({ calls: [{ name: 'edit_file', args: { path: 'src/flag.ts', old_text: n === 1 ? "'init'" : `'v${n - 1}'`, new_text: `'v${n}'` } }] });
+    const srv = await startFakeOpenAi((_b, n) => (n <= 7 ? edit(n) : { content: 'Done.\nCOMMIT: feat: flag' }));
+    cleanups.push(repo.cleanup, srv.close);
+    await new LlmToolAgentRunner(cfgFor(srv.url)).run(input(repo.dir, 'Set the flag'));
+    const results = srv.requests.flatMap((b: any) => toolResults(b));
+    expect(results.some((t: string) => /Factory note: you have edited src\/flag\.ts 6 times\. Stop polishing/.test(t))).toBe(true);
+    expect(results.filter((t: string) => /Stop polishing/.test(t)).length).toBeGreaterThan(0);
+    expect(results[0]).not.toMatch(/Stop polishing/);                                     // not on the first edits
+  });
+});
+

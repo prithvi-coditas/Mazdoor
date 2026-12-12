@@ -5,6 +5,8 @@ import { InterventionRequired } from '../common/types';
 
 export interface ChangedFile { status: 'A' | 'M' | 'D' | 'R'; path: string; oldPath?: string }
 
+const TRANSIENT = /could not resolve|connection (reset|closed|timed out|refused)|timed out|unable to access|early eof|hung up unexpectedly|kex_exchange_identification|broken pipe|network is unreachable|temporary failure|ssh_exchange_identification|remote end hung up|operation timed out/i;
+
 /** Thin deterministic wrapper over the git CLI. All calls are argument arrays; there is no force push anywhere. */
 @Injectable()
 export class GitService {
@@ -13,7 +15,14 @@ export class GitService {
     const forbidden = ['--force', '-f', '--force-with-lease', '--hard'];
     if (args[0] === 'push' && args.some((a) => forbidden.includes(a) || a.startsWith('+'))) throw new Error('Force push is forbidden');
     if (args[0] === 'reset' && args.includes('--hard')) throw new Error('git reset --hard is forbidden');
-    const r = await execFileSafe('git', ['-c', 'core.quotepath=off', ...args], { cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' } });
+    // Network operations are retried when the failure looks transient (dropped connection, DNS, remote hung up): a few bad seconds must not kill a task.
+    // A rejected push (non-fast-forward, permission denied) is NOT transient and is returned at once.
+    const net = ['fetch', 'push', 'clone', 'ls-remote', 'pull'].includes(args[0]);
+    let r = await execFileSafe('git', ['-c', 'core.quotepath=off', ...args], { cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' } });
+    for (let attempt = 0; net && attempt < 4 && r.code !== 0 && TRANSIENT.test(`${r.stderr}\n${r.stdout}`) || (net && attempt < 4 && r.code !== 0 && !r.stderr.trim() && !r.stdout.trim()); attempt++) {
+      await new Promise((res) => setTimeout(res, 3000 * 2 ** attempt));
+      r = await execFileSafe('git', ['-c', 'core.quotepath=off', ...args], { cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' } });
+    }
     return r;
   }
   private async ok(cwd: string, args: string[], timeoutMs?: number): Promise<string> {

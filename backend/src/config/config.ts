@@ -27,6 +27,13 @@ const schema = z.object({
   LLM_CONTEXT_TOKENS: z.coerce.number().int().min(2000).default(32_000),                      // the model's context window; the tool loop trims old output to stay inside it
   LLM_TOOL_CALLING: z.enum(['auto', 'native', 'text']).default('auto'),                       // native = OpenAI tool calls; text = JSON blocks in plain text; auto = try native, fall back to text
   AGENT_RUNNER: z.enum(['auto', 'claude-cli', 'llm']).default('auto'),                        // auto: LLM_PROVIDER=openai-compatible → llm tool loop, otherwise the Claude CLI
+  LLM_REASONING_HEADROOM: z.coerce.number().int().min(0).default(8000),               // added to every non-agent call's max_tokens: a reasoning model thinks first, and a small cap would leave an empty answer (you pay only for tokens used)
+  FINISH_GATE_MAX: z.coerce.number().int().min(0).default(5),                          // how many times the finish gate may send the agent back for missing deliverables per run
+  LLM_NET_PAUSE_MS: z.coerce.number().int().min(0).default(30_000),                   // after the client's own retries are exhausted, the agent loop waits this long and retries the SAME turn (up to 8 times) before it gives up
+  AGENT_MAX_REPLY_TOKENS: z.coerce.number().int().min(1024).default(12_000),           // per-reply cap in the agent loop; a REASONING model spends part of it thinking, so it needs headroom or it returns nothing
+  LLM_STRUCTURED_EXTRA_BODY: z.string().default(''),                                   // JSON merged ONLY into the factory's structured calls (review, diagnosis...), e.g. {"reasoning":{"enabled":false}}: a reasoning model otherwise thinks for the whole token budget on a big diff and returns no answer
+  LLM_EXTRA_BODY: z.string().default(''),                                               // optional JSON merged into every chat request, e.g. {"reasoning":{"effort":"medium"}} for OpenRouter
+  AGENT_READ_BUDGET: z.coerce.number().int().min(3).default(30),                         // read/search/list calls allowed before the agent has written anything; then reads are refused until its first edit
   AGENT_MAX_TURNS: z.coerce.number().int().min(1).default(40),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().default('claude-sonnet-5-5'),
@@ -48,7 +55,7 @@ const schema = z.object({
   AGENT_MODE: z.enum(['agent', 'pipeline']).default('agent'),            // agent: one Claude Code–style tool loop; pipeline: legacy Requirements→Planner→Impact→Coder JSON stages
   AGENT_MODEL: z.string().optional().default(''),
   AGENT_MAX_BUDGET_USD: z.coerce.number().default(3),
-  AGENT_RUN_TIMEOUT_MS: z.coerce.number().default(1_200_000),        // wall-clock limit for one agent run
+  AGENT_RUN_TIMEOUT_MS: z.coerce.number().default(2_400_000),        // wall-clock limit for one agent run
   AGENT_TIMEOUT_MS: z.coerce.number().default(300_000),
   REQUIRE_TESTS: z.string().default('true').transform((v) => v === 'true'),                // changed code must come with tests (the agent is sent back to add them)
   READINESS_CHECK_TIMEOUT_MS: z.coerce.number().default(120_000),                       // per readiness command: a slower one is recorded as "unverified (slow)", not waited for

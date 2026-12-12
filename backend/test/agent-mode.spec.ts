@@ -26,7 +26,7 @@ describe('Agent mode: one Claude Code–style loop inside the factory\'s gates',
     const task = await t.runner.submit(f.repo.id, 'Set the flag to ok');
     const done = await t.waitFor(task.id, t.terminal);
     expect(done.status).toBe('COMPLETED');
-    expect(new Set(t.llm.calls.map((c) => c.purpose))).toEqual(new Set(['reviewer']));           // no requirements/planner/impact/acceptance/commit-message/selection calls
+    expect(new Set(t.llm.calls.map((c) => c.purpose))).toEqual(new Set(['checklist', 'reviewer']));           // no requirements/planner/impact/acceptance/commit-message/selection calls
     for (const s of ['requirements', 'planner', 'impact']) expect((done.stages as any)[s].status).toBe('SKIPPED');
     expect(t.agent.runs).toHaveLength(1);
     const run = t.agent.runs[0];

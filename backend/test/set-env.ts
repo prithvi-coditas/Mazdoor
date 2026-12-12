@@ -11,3 +11,5 @@ for (const k of ['LLM_BASE_URL', 'LLM_API_KEY', 'LLM_MODEL', 'LLM_TEMPERATURE'])
 process.env.LLM_TOOL_CALLING = 'auto'; process.env.LLM_JSON_MODE = 'false'; process.env.LLM_CONTEXT_TOKENS = '32000'; process.env.MAX_DIAGNOSES = '2';
 process.env.BROWSER_CHECK = 'off';   // the browser spec turns it on
 process.env.PUBLISH_MODE = 'branch'; process.env.MAX_CODER_RETRIES = '3'; process.env.AGENT_MAX_TURNS = '40'; process.env.AGENT_MODE = 'agent'; process.env.ALLOW_PUSH = 'true';   // defaults under test, whatever backend/.env tunes for real runs
+process.env.LLM_REASONING_HEADROOM = '0'; process.env.AGENT_MAX_REPLY_TOKENS = '12000';   // test defaults: exact max_tokens assertions
+process.env.LLM_STRUCTURED_EXTRA_BODY = ''; process.env.LLM_EXTRA_BODY = '';   // no provider-specific request fields under test

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { ChecklistItem, unmetItems } from '../agents/completeness';
 
 export interface AgentLogEntry { at: string; prompt: string; result: string }
 const MARK = '<!-- factory:tasks -->';
@@ -14,7 +15,7 @@ const MARK = '<!-- factory:tasks -->';
 export class DeliveryDocsService {
   constructor(private prisma: PrismaService) {}
 
-  async write(root: string, taskId: string, agentLog: AgentLogEntry[], extra: { systemPrompt?: string } = {}) {
+  async write(root: string, taskId: string, agentLog: AgentLogEntry[], extra: { systemPrompt?: string; checklist?: ChecklistItem[]; changed?: string[] } = {}) {
     const task = await this.prisma.task.findUniqueOrThrow({ where: { id: taskId } });
     const [events, runs, approvals] = await Promise.all([
       this.prisma.taskEvent.findMany({ where: { taskId }, orderBy: { id: 'asc' } }),
@@ -43,10 +44,12 @@ export class DeliveryDocsService {
     const section = [
       `### Task ${task.id.slice(0, 10)} — ${task.requirement.split('\n')[0].slice(0, 100)}`, '',
       `- **Requirement:** ${task.requirement.replace(/\n+/g, ' ').slice(0, 600)}`,
+      ...(extra.checklist?.length ? [`- **Deliverables the factory derived from the requirement (and verified before testing):**`, ...extra.checklist.map((it) => `  - [${it.kind}] ${it.title}${it.literals.length ? ` (exact texts: ${it.literals.map((l) => `"${l}"`).join(', ')})` : ''}`), `  - Verification at publish time: ${(() => { const missing = unmetItems(extra.checklist!, extra.changed ?? [], (p) => { try { return fs.readFileSync(path.join(root, p), 'utf8'); } catch { return null; } }); return missing.length ? `still missing: ${missing.join(' | ')}` : 'every deliverable has evidence in the change'; })()}`] : []),
       `- **How it was tested:** ${String(testSummary).slice(0, 500)}`,
       `- **Independent review:** ${runs.some((r) => r.agent === 'reviewer' && r.status === 'COMPLETED') ? 'a separate reviewer stage checked the diff before the push' : 'not recorded'}`,
       `- **Cost:** ${totals.calls} model calls, ${totals.tin + totals.tout} tokens${totals.cost ? `, about $${totals.cost.toFixed(2)}` : ''}`,
       `- **Decisions and human input:** ${approvals.length ? '' : 'none'}`, ...approvals.map((a) => `  - ${a.kind}: ${a.reason.slice(0, 200)} → ${a.status.toLowerCase()}${a.comment ? ` ("${a.comment.slice(0, 200)}")` : ''}${a.decidedBy ? ` by ${a.decidedBy}` : ''}`),
+      ...events.filter((e) => /^Auto-approved/.test(e.message)).map((e) => `  - factory decision: ${e.message.slice(0, 300)}`),
       `- **Where it got stuck:** ${stuck.length ? '' : 'nowhere'}`, ...stuck.slice(0, 12),
       `- **Full trail:** \`factory-logs/task-${task.id.slice(0, 10)}/\``, '',
     ].join('\n');

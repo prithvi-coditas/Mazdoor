@@ -9,6 +9,10 @@ export const CODE_AGENT_RUNNER = 'CODE_AGENT_RUNNER_TOKEN';
 export interface AgentRunInput {
   worktree: string; prompt: string; systemAppend: string; env: NodeJS.ProcessEnv;
   resumeSessionId?: string; allowedBash: string[]; signal?: AbortSignal;
+  /** the factory knows this run must change files (a task, or a correction after failed checks): a run that ends with no edit is not accepted */
+  expectChanges?: boolean;
+  /** asked when the model wants to finish: the deliverables still missing (empty = done). While any are missing the final reply is refused and the model is told what remains. */
+  finishGate?: () => Promise<string[]>;
 }
 export interface AgentRunResult {
   sessionId: string; resultText: string; turns: number; costUsd: number;

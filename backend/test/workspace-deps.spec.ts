@@ -55,4 +55,18 @@ describe('workspace repositories (pnpm / npm workspaces)', () => {
     unlinkNodeModules(src);                                                                       // real (non-link) folders are never removed
     expect(fs.existsSync(path.join(src, 'apps/api/node_modules/fastify'))).toBe(true);
   });
+
+  it('linked node_modules are never staged or committed, even when .gitignore only has "node_modules/" (which does not match a symlink)', () => {
+    const { execFileSync } = require('child_process');
+    const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd, encoding: 'utf8' }).trim();
+    const src = pnpmWs(); fs.writeFileSync(path.join(src, '.gitignore'), 'node_modules/\n');
+    g(src, 'init', '-q', '-b', 'main'); g(src, 'add', '-A'); g(src, 'commit', '-q', '-m', 'init');
+    for (const d of ['node_modules/.pnpm', 'apps/api/node_modules/fastify', 'apps/web/node_modules/vite']) fs.mkdirSync(path.join(src, d), { recursive: true });
+    const wt = path.join(path.dirname(src), `wt-${Date.now()}`); g(src, 'worktree', 'add', '-q', '--detach', wt, 'HEAD');
+    linkNodeModules(src, wt);
+    expect(fs.lstatSync(path.join(wt, 'apps/api/node_modules')).isSymbolicLink()).toBe(true);
+    fs.writeFileSync(path.join(wt, 'feature.ts'), 'export const x = 1;\n');
+    try { g(wt, 'add', '-A', '--', '.', ':(exclude)node_modules'); } catch { /* exits 1 ("ignored path" hint) but still stages the real change; the factory does not treat that as fatal */ }
+    expect(g(wt, 'status', '--porcelain')).toBe('A  feature.ts');                                 // the real file is staged; no node_modules link is staged or left untracked
+  });
 });

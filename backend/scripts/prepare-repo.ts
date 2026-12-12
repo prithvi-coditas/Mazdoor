@@ -4,6 +4,7 @@
  * It runs the same steps the factory runs at the start of a task: sync to the branch tip, pick the Node version, provide pnpm,
  * install dependencies, create + reset the app database, prove typecheck/lint/test pass on the clean commit, and dry-run the push.
  */
+process.env.FACTORY_SKIP_RECOVERY = 'true';   // booting the app here must not mark a RUNNING task of the live factory as interrupted
 process.env.FACTORY_FLOOR_URL = ''; process.env.FACTORY_FLOOR_TOKEN = ''; process.env.EVIDENCE_FILES = 'false';   // screenshots of the pre-warm stay outside the repository
    // a pre-warm must not talk to the status board
 import 'reflect-metadata';

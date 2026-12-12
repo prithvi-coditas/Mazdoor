@@ -14,6 +14,7 @@ const last = (b: any) => b.messages[b.messages.length - 1];
 export function commonReplies(b: any): FakeReply | null {
   const s = sys(b); const prompt = String(b.messages?.[1]?.content ?? '');
   if (/independent senior code reviewer/.test(s)) return { content: JSON.stringify({ verdict: 'approve', summary: 'ok', issues: [], checks: {}, testAdequacy: 'adequate', testGaps: [] }) };
+  if (/delivery planner/.test(s)) return { content: JSON.stringify({ items: [{ title: 'Implement the change', kind: 'backend', literals: [] }] }) };
   if (/commit author/.test(s)) return { content: JSON.stringify({ subject: 'feat: set flag to ok', body: 'Sets FLAG.' }) };
   if (/acceptance validator/.test(s)) return { content: JSON.stringify({ criteria: [{ criterion: 'FLAG equals ok', status: 'met', evidence: 'check passed' }] }) };
   if (/select which files/.test(s)) return { content: JSON.stringify({ files: [{ path: 'src/flag.ts', reason: 'holds the flag' }] }) };

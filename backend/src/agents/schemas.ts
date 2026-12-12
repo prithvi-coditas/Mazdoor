@@ -55,7 +55,8 @@ export type CoderOutput = z.infer<typeof CoderOutputSchema>;
 
 /** Only findings in these categories may send a diff back to the Coder. Everything else is reported but never blocks. */
 export const BREAKING_CATEGORIES = ['breaks_functionality', 'security', 'data_loss', 'unmet_requirement'];
-export const isBlockingIssue = (i: { severity: string; category?: string }) => (i.severity === 'blocker' || i.severity === 'major') && BREAKING_CATEGORIES.includes(i.category ?? 'other');
+/** An unmet requirement ALWAYS blocks, whatever severity the model attached to it: a small model downgrades real misses (wrong accessible name, missing editing) to "minor". Other breaking categories block only at major/blocker. */
+export const isBlockingIssue = (i: { severity: string; category?: string }) => i.category === 'unmet_requirement' || ((i.severity === 'blocker' || i.severity === 'major') && BREAKING_CATEGORIES.includes(i.category ?? 'other'));
 
 export const ReviewSchema = z.object({
   verdict: z.enum(['approve', 'reject']),

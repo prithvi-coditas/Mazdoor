@@ -12,6 +12,8 @@ export class FactoryLock implements OnModuleInit {
 
   async onModuleInit() {
     await this.prisma.factoryLock.upsert({ where: { id: 1 }, create: { id: 1 }, update: {} });
+    // Tools that boot the app only to reuse its services (scripts/prepare-repo.ts) must NEVER touch a live factory's running task.
+    if (process.env.FACTORY_SKIP_RECOVERY === 'true') return;
     // Crash recovery: a lock held by a task that is not actually executing in this fresh process must not block the factory forever.
     const lock = await this.prisma.factoryLock.findUnique({ where: { id: 1 } });
     if (lock?.taskId) {

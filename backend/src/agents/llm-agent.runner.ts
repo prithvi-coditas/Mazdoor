@@ -32,6 +32,7 @@ const NATIVE_NOTES = (allowed: string[]) => `TOOLS: use the provided functions t
 
 const SHELL_META = /[;&|`$<>\\\n\r(){}]/;
 const MAX_OUT = 3500;
+const READ_TOOLS = new Set(['list_files', 'grep', 'read_file']); const WRITE_TOOLS = new Set(['edit_file', 'write_file']);
 const tailOf = (s: string, n = MAX_OUT) => (s.length > n ? `…[${s.length - n} earlier characters omitted]\n${s.slice(-n)}` : s);
 
 /** Quote-aware split of a command line into argv (no shell is ever involved). */
@@ -70,22 +71,47 @@ export class LlmToolAgentRunner extends CodeAgentRunner {
     this.sessions.set(sessionId, history); if (this.sessions.size > 30) this.sessions.delete(this.sessions.keys().next().value as string);
 
     const deadline = Date.now() + this.cfg.AGENT_RUN_TIMEOUT_MS; let turns = 0; let resultText = ''; let isError = false; let stopReason = 'end_turn';
-    let lastSig = ''; let repeats = 0; let empty = 0; const trace: string[] = [];
+    let lastSig = ''; let repeats = 0; let empty = 0; const trace: string[] = []; let reads = 0; let edits = 0; let noWriteNudges = 0; let gatePushes = 0; let netRetries = 0; const editsByPath = new Map<string, number>();
     for (; turns < this.cfg.AGENT_MAX_TURNS;) {
       if (i.signal?.aborted) throw new Error('Cancelled');
       if (Date.now() > deadline) { isError = true; stopReason = 'timeout'; resultText = resultText || 'Stopped: the agent run exceeded its time limit.'; break; }
       this.fit(history);
       let res;
-      try { res = await this.client.chat({ messages: history, tools: this.textMode ? undefined : TOOLS, maxTokens: 4096, timeoutMs: Math.max(30_000, Math.min(300_000, deadline - Date.now())), signal: i.signal }); }
+      try { res = await this.client.chat({ messages: history, tools: this.textMode ? undefined : TOOLS, maxTokens: this.cfg.AGENT_MAX_REPLY_TOKENS, timeoutMs: Math.max(30_000, Math.min(300_000, deadline - Date.now())), signal: i.signal }); }
       catch (e: any) {
         // a server that does not understand native tool calls: switch to the text protocol once and retry this turn
         if (!this.textMode && this.cfg.LLM_TOOL_CALLING === 'auto' && e instanceof ChatHttpError && (e.status === 400 || e.status === 422) && /tool|function/i.test(e.message)) { this.textMode = true; history[0] = { role: 'system', content: system() }; continue; }
+        // a dropped connection / timeout / overloaded endpoint is not the end of a long run: wait and retry the SAME turn (nothing is lost, the work area is intact)
+        const transient = e instanceof ChatHttpError ? (e.status === 429 || e.status >= 500) : /fetch failed|timed out|ECONN|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket|network|terminated|other side closed/i.test(String(e?.message ?? e));   // configuration errors are NOT transient
+        if (transient && !/Cancelled/.test(String(e?.message)) && netRetries < 8) {
+          netRetries++; trace.push(`#${turns} model unreachable (${String(e?.message).slice(0, 60)}): waiting, retry ${netRetries}/8`);
+          await new Promise<void>((resolve) => { const tm = setTimeout(resolve, this.cfg.LLM_NET_PAUSE_MS); i.signal?.addEventListener('abort', () => { clearTimeout(tm); resolve(); }, { once: true }); });
+          continue;
+        }
         throw e;
       }
       turns++; usage.input += res.usage.inputTokens; usage.output += res.usage.outputTokens;
       const calls = res.toolCalls.length ? res.toolCalls.map((c) => ({ id: c.id, name: c.name, raw: c.arguments })) : this.textMode || this.looksLikeToolText(res.content) ? this.parseTextCalls(res.content) : [];
       if (!calls.length) {
-        if (!res.content.trim()) { if (++empty >= 2) { isError = true; stopReason = 'empty'; resultText = 'The model returned empty answers.'; break; } history.push({ role: 'user', content: 'Your reply was empty. Continue the task, or finish with a short summary and the COMMIT line.' }); continue; }
+        if (!res.content.trim()) { if (++empty >= 4) { isError = true; stopReason = 'empty'; resultText = 'The model returned empty answers.'; break; } history.push({ role: 'user', content: 'Your reply was empty. Continue the task, or finish with a short summary and the COMMIT line.' }); continue; }
+        // A model that announces work ("Now I'll write the code...") without calling a tool has not done it. In a FRESH session, before anything was written
+        // and without a final COMMIT line or a question, push back instead of accepting that text as the final answer.
+        const mustChange = !!i.expectChanges;   // also for RESUMED sessions (correction cycles): there, "I looked and I'm done" with no edit is exactly the failure to push back on
+        if ((mustChange || !i.resumeSessionId) && edits === 0 && noWriteNudges < 4 && (mustChange || !/^COMMIT:/m.test(res.content)) && !/^NEEDS_INPUT:/m.test(res.content)) {
+          noWriteNudges++; history.push({ role: 'assistant', content: res.content });
+          history.push({ role: 'user', content: 'You have not changed any file in this step, and text without a tool call changes nothing. The checks above are still failing because of what is missing. Do not explain: call write_file or edit_file NOW (one call per file), then run the tests.' });
+          continue;
+        }
+        // FINISH GATE: the model says it is done. The factory checks the deliverables it was given; missing ones send it back in the SAME session.
+        if (i.finishGate && gatePushes < this.cfg.FINISH_GATE_MAX) {
+          let unmet: string[] = []; try { unmet = await i.finishGate(); } catch { /* a broken gate never blocks */ }
+          if (unmet.length) {
+            gatePushes++; trace.push(`#${turns} finish-gate => ${unmet.length} missing`);
+            history.push({ role: 'assistant', content: res.content });
+            history.push({ role: 'user', content: `You are NOT done yet. These deliverables are still missing:\n${unmet.map((u) => `- ${u}`).join('\n')}\nContinue now: create or edit the files for them (one call per file), run the tests, and reply with your final summary and the COMMIT line only when every item exists.` });
+            continue;
+          }
+        }
         history.push({ role: 'assistant', content: res.content }); resultText = res.content; break;
       }
       const native = res.toolCalls.length > 0;
@@ -93,7 +119,22 @@ export class LlmToolAgentRunner extends CodeAgentRunner {
       const textResults: string[] = [];
       for (const c of calls) {
         const sig = `${c.name}:${c.raw}`; repeats = sig === lastSig ? repeats + 1 : 0; lastSig = sig;
-        const out = repeats >= 2 ? 'You have made this exact call several times with the same result. Change your approach: read a different part of the file, or finish.' : await this.exec(i, c.name, c.raw, denials);
+        const isRead = READ_TOOLS.has(c.name); let refused = false;
+        let out: string;
+        if (repeats >= 2) out = 'You have made this exact call several times with the same result. Change your approach: read a different part of the file, or finish.';
+        else if (isRead && reads >= this.cfg.AGENT_READ_BUDGET + edits * 6) {   // exploration is bounded: every edit earns only a few more reads, so the model alternates reading and writing instead of re-reading the repo
+          refused = true; denials.push({ tool: c.name, input: `read budget (${this.cfg.AGENT_READ_BUDGET}) used` });
+          out = `Refused: you have already used ${reads} read/search calls and made ${edits} edit(s). STOP exploring. Write the next file NOW with write_file / edit_file, using what you already know (make reasonable assumptions and state them in your final reply). Each edit you make earns a few more reads.`;
+        } else out = await this.exec(i, c.name, c.raw, denials);
+        if (isRead && !refused) reads++;
+        if (WRITE_TOOLS.has(c.name) && /^OK/.test(out)) {
+          edits++;
+          // polishing guard: the same file edited again and again is the main source of wasted turns and tokens
+          let p = ''; try { p = String(JSON.parse(c.raw || '{}').path ?? ''); } catch { /* ignore */ }
+          if (p) { const n = (editsByPath.get(p) ?? 0) + 1; editsByPath.set(p, n); if (n >= 6 && n % 3 === 0) out += `\n\n[Factory note: you have edited ${p} ${n} times. Stop polishing it: make sure the tests pass, then move to the next missing deliverable or give your final reply.]`; }
+        }
+        // a gentle, repeated reminder appended to the last result of the turn while nothing has been written
+        if (c === calls[calls.length - 1] && turns >= 8 && turns % 6 === 2 && reads > edits * 3 + 6) out += `\n\n[Factory note: ${turns} of ${this.cfg.AGENT_MAX_TURNS} turns used, ${reads} reads, ${edits} edit(s). Stop reading: write the next file now (API route, UI, tests, README), then run the tests.]`;
         trace.push(`#${turns} ${c.name} ${String(c.raw).replace(/\s+/g, ' ').slice(0, 90)} => ${out.split('\n')[0].slice(0, 70)}`);
         if (native) history.push({ role: 'tool', tool_call_id: c.id, content: out }); else textResults.push(`Result of ${c.name}:\n${out}`);
       }

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
 
 /** package.json files of the root and of its workspace members (pnpm-workspace.yaml packages / package.json workspaces), relative to dir. */
 export function workspaceManifests(dir: string): string[] {
@@ -26,6 +27,21 @@ export function linkNodeModules(fromDir: string, toDir: string) {
     const src = path.join(fromDir, rel, 'node_modules'); const dst = path.join(toDir, rel, 'node_modules');
     try { if (fs.existsSync(src) && !fs.existsSync(dst)) { fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.symlinkSync(src, dst, 'dir'); } } catch { /* best effort */ }
   }
+  excludeNodeModules(toDir);
+}
+
+/**
+ * A symlink named node_modules is NOT matched by the usual "node_modules/" .gitignore line (that pattern only matches directories), so it would be
+ * staged and committed. The repository's local exclude file (never part of a commit) makes git ignore it at any depth, files and links alike.
+ */
+export function excludeNodeModules(dir: string) {
+  try {
+    const r = spawnSync('git', ['rev-parse', '--git-path', 'info/exclude'], { cwd: dir, encoding: 'utf8' });
+    if (r.status !== 0) return;
+    const file = path.resolve(dir, r.stdout.trim());
+    const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (!/^node_modules$/m.test(cur)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `${cur}${cur && !cur.endsWith('\n') ? '\n' : ''}node_modules\n`); }
+  } catch { /* best effort */ }
 }
 
 /** Removes ONLY the symlinked node_modules (the shared ones) so an install in this copy cannot write through into the source clone. */
