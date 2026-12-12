@@ -1,0 +1,465 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+}
+
+enum Freshness {
+  FRESH
+  STALE
+  FAILED
+}
+enum SnapshotStatus {
+  BUILDING
+  VERIFIED
+  FAILED
+}
+enum TaskStatus {
+  QUEUED
+  RUNNING
+  AWAITING_APPROVAL
+  AWAITING_INTERVENTION
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+enum StageStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  AWAITING_APPROVAL
+  SKIPPED
+}
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+enum ContextScope {
+  FILE
+  SYMBOL
+  REPO
+}
+
+model Repository {
+  id                String   @id @default(cuid())
+  name              String
+  localPath         String   @unique
+  remoteUrl         String?
+  defaultBranch     String
+  activeBranch      String
+  latestIndexedSha  String?
+  registeredAt      DateTime @default(now())
+  files             File[]
+  symbols           Symbol[]
+  snapshots         RepositorySnapshot[]
+  contextEntries    ContextEntry[]
+  dependencies      Dependency[]
+  tasks             Task[]
+  branches          Branch[]
+  chunks            CodeChunk[]
+  jobs              IndexingJob[]
+  @@map("repositories")
+}
+
+model RepositorySnapshot {
+  id          String         @id @default(cuid())
+  repoId      String
+  branchId    String
+  parentSnapshotId String?
+  commitSha   String
+  status      SnapshotStatus @default(BUILDING)
+  kind        String         // bootstrap | incremental | sync
+  fileCount   Int            @default(0)
+  stats       Json?
+  error       String?
+  createdAt   DateTime       @default(now())
+  completedAt DateTime?
+  repo        Repository     @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  branch      Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  @@index([repoId, status])
+  @@index([branchId, status])
+  @@index([commitSha])
+  @@map("repository_snapshots")
+}
+
+// Structural metadata (deterministic: AST + hashing)
+model File {
+  id                String    @id @default(cuid())
+  repoId            String
+  branchId          String
+  path              String
+  language          String
+  contentHash       String
+  sizeBytes         Int
+  imports           Json      @default("[]")   // [{specifier, resolvedPath?, names[]}]
+  exports           Json      @default("[]")   // [{name, kind, signatureHash}]
+  exportsHash       String?                    // hash over exported signatures: drives structural invalidation
+  facts             Json      @default("{}")   // AST-derived refs/interactions used to (re)build dependencies deterministically
+  indexedCommitSha  String?
+  structuralVersion Int       @default(1)
+  freshness         Freshness @default(FRESH)
+  active            Boolean   @default(true)
+  lastError         String?
+  lastIndexedAt     DateTime  @default(now())
+  repo              Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  branch            Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  symbols           Symbol[]
+  chunks            CodeChunk[]
+  contextEntries    ContextEntry[]
+  depsFrom          Dependency[] @relation("depFromFile")
+  depsTo            Dependency[] @relation("depToFile")
+  @@unique([branchId, path])
+  @@index([branchId, active])
+  @@index([repoId, freshness])
+  @@index([contentHash])
+  @@index([indexedCommitSha])
+  @@map("files")
+}
+
+model Symbol {
+  id            String   @id @default(cuid())
+  repoId        String
+  branchId      String
+  fileId        String
+  name          String
+  qualifiedName String               // Class.method
+  kind          String               // function | class | method | interface | type | enum | variable
+  signature     String
+  params        Json     @default("[]")
+  returnType    String?
+  startLine     Int
+  endLine       Int
+  exported      Boolean  @default(false)
+  parentName    String?
+  signatureHash String
+  bodyHash      String
+  decorators    Json     @default("[]")
+  active        Boolean  @default(true)
+  lastIndexedAt DateTime @default(now())
+  repo          Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  file          File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  contextEntries ContextEntry[]
+  depsFrom      Dependency[] @relation("depFromSymbol")
+  depsTo        Dependency[] @relation("depToSymbol")
+  @@unique([fileId, qualifiedName])
+  @@index([branchId, name])
+  @@index([repoId, name])
+  @@index([repoId, kind])
+  @@index([signatureHash])
+  @@map("symbols")
+}
+
+// Semantic context (LLM-generated), separated from structure and deduplicated by content hash
+model ContextEntry {
+  id                String       @id @default(cuid())
+  repoId            String
+  branchId          String
+  scope             ContextScope
+  fileId            String?
+  symbolId          String?
+  contextType       String       // file_summary | symbol_semantics | repo_architecture
+  contentHash       String       // hash of the source this was derived from (file hash, or symbol bodyHash+signatureHash)
+  commitSha         String
+  generationVersion Int
+  data              Json
+  stale             Boolean      @default(false)
+  createdAt         DateTime     @default(now())
+  lastIndexedAt     DateTime     @default(now())
+  repo              Repository   @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  file              File?        @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  symbol            Symbol?      @relation(fields: [symbolId], references: [id], onDelete: Cascade)
+  @@index([repoId, contextType])
+  @@index([fileId, stale])
+  @@index([symbolId, stale])
+  @@index([contentHash])
+  @@index([commitSha])
+  @@map("context_entries")
+}
+
+model Dependency {
+  id           String   @id @default(cuid())
+  repoId       String
+  branchId     String
+  fromFileId   String
+  fromSymbolId String?
+  toFileId     String?
+  toSymbolId   String?
+  toExternal   String?          // npm package / unresolved specifier
+  kind         String           // imports | calls | extends | implements | injects | db | api
+  source       String   @default("ast")  // ast | llm
+  detail       String?
+  repo         Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  fromFile     File     @relation("depFromFile", fields: [fromFileId], references: [id], onDelete: Cascade)
+  toFile       File?    @relation("depToFile", fields: [toFileId], references: [id], onDelete: Cascade)
+  fromSymbol   Symbol?  @relation("depFromSymbol", fields: [fromSymbolId], references: [id], onDelete: Cascade)
+  toSymbol     Symbol?  @relation("depToSymbol", fields: [toSymbolId], references: [id], onDelete: Cascade)
+  @@index([branchId, fromFileId])
+  @@index([branchId, toFileId])
+  @@index([repoId, fromFileId])
+  @@index([repoId, toFileId])
+  @@index([fromSymbolId])
+  @@index([toSymbolId])
+  @@index([kind])
+  @@map("dependencies")
+}
+
+model Task {
+  id            String     @id @default(cuid())
+  repoId        String
+  requirement   String
+  status        TaskStatus @default(QUEUED)
+  currentStage  String?
+  stages        Json       @default("{}")     // stage -> {status, startedAt, endedAt}
+  retryCount    Int        @default(0)
+  branch        String?
+  targetBranch  String?
+  kind          String     @default("change")   // change | propagate
+  parentTaskId  String?
+  sourceCommit  String?
+  workBranch    String?
+  worktreePath  String?
+  baseSha       String?
+  commitSha     String?
+  error         String?
+  cancelRequested Boolean  @default(false)
+  createdAt     DateTime   @default(now())
+  startedAt     DateTime?
+  endedAt       DateTime?
+  repo          Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  events        TaskEvent[]
+  agentRuns     AgentRun[]
+  approvals     Approval[]
+  report        ExecutionReport?
+  @@index([repoId, status])
+  @@index([status, createdAt])
+  @@map("tasks")
+}
+
+model TaskEvent {
+  id        Int      @id @default(autoincrement())
+  taskId    String
+  repoId    String
+  type      String   // stage.started | stage.completed | log | approval.requested | ...
+  stage     String?
+  level     String   @default("info")
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@index([taskId, id])
+  @@map("task_events")
+}
+
+model AgentRun {
+  id         String    @id @default(cuid())
+  taskId     String
+  agent      String
+  attempt    Int       @default(1)
+  input      Json?
+  output     Json?
+  status     StageStatus @default(RUNNING)
+  error      String?
+  tokensIn   Int       @default(0)
+  tokensOut  Int       @default(0)
+  llmCalls   Int       @default(0)
+  costUsd    Float     @default(0)
+  startedAt  DateTime  @default(now())
+  endedAt    DateTime?
+  task       Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@index([taskId, agent])
+  @@map("agent_runs")
+}
+
+model Approval {
+  id         String         @id @default(cuid())
+  taskId     String
+  kind       String         // risk | intervention | publish
+  reason     String
+  details    Json?
+  status     ApprovalStatus @default(PENDING)
+  decidedBy  String?
+  comment    String?
+  createdAt  DateTime       @default(now())
+  decidedAt  DateTime?
+  task       Task           @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@index([taskId, status])
+  @@map("approvals")
+}
+
+model ExecutionReport {
+  id        String   @id @default(cuid())
+  taskId    String   @unique
+  repoId    String
+  data      Json
+  createdAt DateTime @default(now())
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@index([repoId])
+  @@map("execution_reports")
+}
+
+model FactoryLock {
+  id        Int       @id            // always 1
+  taskId    String?
+  repoId    String?
+  acquiredAt DateTime?
+  @@map("factory_lock")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// On-demand, branch-aware chunk index (structure lives in files/symbols; semantics and embeddings are content-addressed)
+// ---------------------------------------------------------------------------------------------------------------
+
+model Branch {
+  id               String   @id @default(cuid())
+  repoId           String
+  name             String
+  headSha          String?                  // last observed local head
+  remoteSha        String?                  // last observed remote head (git ls-remote, no webhooks)
+  lastIndexedSha   String?                  // commit whose snapshot is ACTIVE (fully indexed)
+  activeSnapshotId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  repo             Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  files            File[]
+  snapshots        RepositorySnapshot[]
+  chunks           CodeChunk[]
+  jobs             IndexingJob[]
+  @@unique([repoId, name])
+  @@map("branches")
+}
+
+/// One AST-derived section of source (module shell, class shell, function, method, ...) in one branch.
+/// Logical identity = (branch, file path, kind, qualified name); `stableId` survives renames/moves.
+model CodeChunk {
+  id                  String   @id @default(cuid())
+  repoId              String
+  branchId            String
+  fileId              String
+  filePath            String
+  kind                String                // module | class | function | method | constructor | interface | type | enum | variable
+  symbolName          String
+  qualifiedName       String
+  parentQualifiedName String?
+  stableId            String                // sha256(repo|path|kind|qualifiedName) at creation; kept through rename/move
+  signature           String
+  startLine           Int
+  endLine             Int
+  startOffset         Int
+  endOffset           Int
+  sourceHash          String                // sha256 of the chunk source (class/module: of the shell without member bodies)
+  fileHash            String                // sha256 of the whole file this chunk was last VALIDATED against
+  semanticKey         String?
+  embeddingKey        String?
+  commitSha           String
+  extractionVersion   Int
+  renamedFrom         String?
+  indexedAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  repo                Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  branch              Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  file                File       @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  semantic            SemanticContext? @relation(fields: [semanticKey], references: [key])
+  embedding           Embedding?       @relation(fields: [embeddingKey], references: [key])
+  @@unique([branchId, filePath, kind, qualifiedName])
+  @@unique([branchId, stableId])
+  @@index([branchId, filePath])
+  @@index([branchId, symbolName])
+  @@index([fileId])
+  @@index([sourceHash])
+  @@index([embeddingKey])
+  @@map("code_chunks")
+}
+
+/// LLM-generated, source-grounded description. Content-addressed so identical source is never re-described.
+model SemanticContext {
+  key        String   @id            // sha256(sourceHash | semanticVersion | kind)
+  sourceHash String
+  version    Int
+  kind       String
+  data       Json
+  llmModel   String?
+  createdAt  DateTime @default(now())
+  chunks     CodeChunk[]
+  @@index([sourceHash])
+  @@map("semantic_contexts")
+}
+
+/// Content-addressed embedding (safe to share across branches: key = hash of model + exact input text).
+model Embedding {
+  key          String   @id           // sha256(model | modelVersion | text)
+  model        String
+  modelVersion String
+  dims         Int
+  inputHash    String
+  vec          Unsupported("vector(384)")?
+  createdAt    DateTime @default(now())
+  chunks       CodeChunk[]
+  @@index([model, modelVersion])
+  @@map("embeddings")
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+/// Durable, idempotent indexing job. `dedupeKey` makes enqueue idempotent; leases make workers restart-safe.
+model IndexingJob {
+  id          String    @id @default(cuid())
+  repoId      String
+  branchId    String
+  kind        String                  // ensure_chunks | push_sync | reconcile
+  commitSha   String
+  baseSha     String?
+  payload     Json
+  dedupeKey   String    @unique
+  status      JobStatus @default(PENDING)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(3)
+  lockedBy    String?
+  lockExpiresAt DateTime?
+  runAfter    DateTime  @default(now())
+  error       String?
+  stats       Json?
+  createdAt   DateTime  @default(now())
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  repo        Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  branch      Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  events      IndexingEvent[]
+  @@index([status, runAfter])
+  @@index([branchId, status])
+  @@map("indexing_jobs")
+}
+
+model IndexingEvent {
+  id        Int      @id @default(autoincrement())
+  jobId     String
+  type      String
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+  job       IndexingJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  @@index([jobId, id])
+  @@map("indexing_events")
+}
+
+model RetrievalRun {
+  id           String   @id @default(cuid())
+  repoId       String
+  branchId     String
+  taskId       String?
+  commitSha    String
+  requirement  String
+  data         Json
+  createdAt    DateTime @default(now())
+  @@index([repoId, branchId])
+  @@index([taskId])
+  @@map("retrieval_runs")
+}
