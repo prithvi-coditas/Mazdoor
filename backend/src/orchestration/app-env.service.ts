@@ -84,22 +84,63 @@ export class AppEnvironmentService {
       try { url = await this.sharedServerDatabase(dir, opts.fresh); how = `database ${this.dbName(dir)} on the factory's Postgres`; }
       catch (e: any) { throw new InterventionRequired(`The application needs PostgreSQL but none is available (no Docker, and the factory's own database refused: ${String(e.message).slice(0, 200)}). Set APP_DATABASE_URL in backend/.env.`); }
     }
-    env.DATABASE_URL = url; env.TEST_DATABASE_URL ??= url;
-    this.materializeEnvFiles(dir, url);
+    const testUrl = this.testUrlFor(url);   // many repos refuse to reset a database whose name does not end in _test
+    const ports = await this.remapPorts(dir);
+    env.DATABASE_URL = url; env.TEST_DATABASE_URL = testUrl;
+    for (const [k, v] of Object.entries(ports.values)) env[k] = v;
+    this.materializeEnvFiles(dir, { DATABASE_URL: url, TEST_DATABASE_URL: testUrl, ...ports.values }, ports.map);
     const ran = await this.runSchemaScripts(dir, env, log, opts.signal);
     return `Database ready via ${how}${ran.length ? `; ran ${ran.join(', ')}` : '; the repo has no migrate/seed scripts'}`;
   }
 
-  /** Copies .env.example → .env (only where .env is gitignored, so nothing secret or local is ever committed), with DATABASE_URL pointed at our database. */
-  materializeEnvFiles(dir: string, url: string) {
+  /** The application's test database: same server, name = <app db>_test. */
+  testUrlFor(url: string): string { const u = new URL(url); u.pathname = `${u.pathname}_test`; return u.toString(); }
+
+  /**
+   * Ports in .env.example that would collide with the factory's own server (its API port and 3000) are moved to free ports,
+   * and every URL that pointed at the old port follows (e.g. API_PORT=4000 and VITE_API_TARGET=http://localhost:4000).
+   */
+  async remapPorts(dir: string): Promise<{ values: Record<string, string>; map: Record<string, string> }> {
+    const reserved = new Set([String(this.cfg.PORT), '3000', '4000']);
+    const map: Record<string, string> = {}; const values: Record<string, string> = {};
+    for (const d of this.packageDirs(dir)) {
+      for (const line of (this.read(path.join(d, '.env.example')) ?? '').split('\n')) {
+        const m = line.match(/^([A-Z0-9_]*PORT)=["']?(\d+)["']?\s*$/);
+        if (m && reserved.has(m[2])) { map[m[2]] ??= String(await this.freePort()); values[m[1]] = map[m[2]]; }
+      }
+    }
+    return { values, map };
+  }
+  private freePort(): Promise<number> {
+    return new Promise((resolve, reject) => { const s = require('net').createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); s.on('error', reject); });
+  }
+
+  /** Writes .env from .env.example (only where .env is gitignored, so nothing local is ever committed) with our values; URLs follow remapped ports. */
+  materializeEnvFiles(dir: string, values: Record<string, string>, portMap: Record<string, string> = {}) {
     for (const d of this.packageDirs(dir)) {
       const ex = path.join(d, '.env.example'); const target = path.join(d, '.env');
       if (!fs.existsSync(ex)) continue;
-      const body = fs.readFileSync(ex, 'utf8');
-      const out = /^DATABASE_URL=/m.test(body) ? body.replace(/^DATABASE_URL=.*$/m, `DATABASE_URL=${url}`) : `${body.replace(/\n?$/, '\n')}DATABASE_URL=${url}\n`;
       if (fs.existsSync(target) && !fs.readFileSync(target, 'utf8').includes('# written by the factory')) continue;   // never overwrite a human's file
       if (!this.gitIgnored(dir, path.relative(dir, target))) continue;
+      const seen = new Set<string>();
+      let out = fs.readFileSync(ex, 'utf8').split('\n').map((line) => {
+        const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
+        if (!m) return line;
+        seen.add(m[1]);
+        if (m[1] in values) return `${m[1]}=${values[m[1]]}`;
+        let v = m[2]; for (const [from, to] of Object.entries(portMap)) v = v.replace(new RegExp(`(localhost|127\\.0\\.0\\.1):${from}\\b`, 'g'), `$1:${to}`);
+        return `${m[1]}=${v}`;
+      }).join('\n');
+      if (!seen.has('DATABASE_URL') && values.DATABASE_URL) out = `${out.replace(/\n?$/, '\n')}DATABASE_URL=${values.DATABASE_URL}\n`;
       fs.writeFileSync(target, `# written by the factory\n${out}`);
+    }
+  }
+
+  /** Copies the .env files already written in the main clone into a worktree (same relative paths), so both see the same database and ports. */
+  copyEnvFiles(fromDir: string, toDir: string) {
+    for (const d of this.packageDirs(fromDir)) {
+      const src = path.join(d, '.env'); const rel = path.relative(fromDir, src);
+      if (fs.existsSync(src) && (this.read(src) ?? '').includes('# written by the factory')) { try { fs.mkdirSync(path.dirname(path.join(toDir, rel)), { recursive: true }); fs.copyFileSync(src, path.join(toDir, rel)); } catch { /* best effort */ } }
     }
   }
 

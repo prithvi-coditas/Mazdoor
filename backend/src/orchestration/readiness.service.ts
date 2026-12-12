@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { linkNodeModules } from '../common/workspace';
 import * as path from 'path';
 import { Inject, Injectable } from '@nestjs/common';
 import { AppConfig, CONFIG } from '../config/config';
@@ -49,8 +50,7 @@ export class ReadinessService {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
       const add = await this.git.run(repoPath, ['worktree', 'add', '--detach', dir, sha]);
       if (add.code !== 0) throw new Error(`could not create a clean copy of ${sha.slice(0, 8)}: ${add.stderr.trim().slice(0, 200)}`);
-      const nm = path.join(repoPath, 'node_modules');
-      if (fs.existsSync(nm)) fs.symlinkSync(nm, path.join(dir, 'node_modules'), 'dir');
+      linkNodeModules(repoPath, dir);
       for (const p of todo) {
         await log(`Readiness: running ${p.display} on the clean ${sha.slice(0, 8)}`);
         const bin = p.bin.startsWith(repoPath) ? path.join(dir, path.relative(repoPath, p.bin)) : p.bin;

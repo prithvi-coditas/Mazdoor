@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { linkNodeModules } from '../common/workspace';
 import * as path from 'path';
 import { Inject, Injectable } from '@nestjs/common';
 import { Repository, Task } from '@prisma/client';
@@ -159,9 +160,8 @@ export class Coordinator {
       fs.mkdirSync(path.dirname(wt), { recursive: true });
       await this.git.addWorktree(repo.localPath, wt, ctx.branch, s.sha);
       ctx.worktree = wt;
-      if (ctx.runtime?.env.DATABASE_URL) this.appEnv.materializeEnvFiles(wt, ctx.runtime.env.DATABASE_URL);
-      const nm = path.join(repo.localPath, 'node_modules');
-      if (fs.existsSync(nm)) fs.symlinkSync(nm, path.join(wt, 'node_modules'), 'dir');
+      if (ctx.runtime?.env.DATABASE_URL) this.appEnv.copyEnvFiles(repo.localPath, wt);
+      linkNodeModules(repo.localPath, wt);
       await this.prisma.task.update({ where: { id: task.id }, data: { baseSha: s.sha, branch: ctx.branch, workBranch: ctx.branch, worktreePath: wt } });
       await log(`Isolated worktree ready: ${wt} (branch ${ctx.branch})`);
       return { sha: s.sha, externalChanges, changed: changed.slice(0, 50), note: s.note, deps, node: ctx.runtime?.version, readiness: ctx.readiness ? { ready: ctx.readiness.ready, summary: ctx.readiness.summary, cached: ctx.readiness.cached, baselineFailing: ctx.readiness.baselineFailing } : undefined };
@@ -590,19 +590,26 @@ export class Coordinator {
   private async dependenciesChanged(ctx: Ctx, root: string): Promise<boolean> {
     try {
       const pick = (j: any) => JSON.stringify([j.dependencies ?? {}, j.devDependencies ?? {}, j.optionalDependencies ?? {}, j.peerDependencies ?? {}]);
-      const before = JSON.parse((await this.git.showFile(ctx.repo.localPath, ctx.baseSha!, 'package.json')) ?? '{}');
-      return pick(before) !== pick(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')));
+      for (const m of this.deps.workspaceManifests(root)) {   // the root and every workspace member
+        const before = JSON.parse((await this.git.showFile(ctx.repo.localPath, ctx.baseSha!, m)) ?? '{}');
+        if (pick(before) !== pick(JSON.parse(fs.readFileSync(path.join(root, m), 'utf8')))) return true;
+      }
+      return false;
     } catch { return false; }
   }
 
   /** Dependencies the agent added to package.json (compared with the base commit): always a human decision. */
   private async addedDependencies(ctx: Ctx, root: string): Promise<Array<{ name: string; justification: string }>> {
     try {
-      const before = JSON.parse((await this.git.showFile(ctx.repo.localPath, ctx.baseSha!, 'package.json')) ?? '{}');
-      const after = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
       const names = (j: any) => new Set(Object.keys({ ...j.dependencies, ...j.devDependencies }));
-      const b = names(before);
-      return [...names(after)].filter((n) => !b.has(n)).map((name) => ({ name, justification: 'added by the agent' }));
+      const added = new Map<string, string>();
+      for (const m of this.deps.workspaceManifests(root)) {   // the root and every workspace member
+        const before = JSON.parse((await this.git.showFile(ctx.repo.localPath, ctx.baseSha!, m)) ?? '{}');
+        const after = JSON.parse(fs.readFileSync(path.join(root, m), 'utf8'));
+        const b = names(before);
+        for (const n of names(after)) if (!b.has(n)) added.set(n, m === 'package.json' ? 'added by the agent' : `added by the agent in ${m}`);
+      }
+      return [...added].map(([name, justification]) => ({ name, justification }));
     } catch { return []; }
   }
 

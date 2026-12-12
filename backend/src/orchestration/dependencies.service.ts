@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { unlinkNodeModules, workspaceManifests } from '../common/workspace';
 import * as path from 'path';
 import { Inject, Injectable } from '@nestjs/common';
 import { AppConfig, CONFIG } from '../config/config';
@@ -17,12 +18,15 @@ const STAMP = '.factory-deps-hash';
 export class DependenciesService {
   constructor(@Inject(CONFIG) private cfg: AppConfig) {}
 
+  workspaceManifests(dir: string): string[] { return workspaceManifests(dir); }
+
   fingerprint(dir: string, extra = ''): { hash: string; manager: 'npm' | 'yarn' | 'pnpm'; lock: boolean } | null {
     const pkgPath = path.join(dir, 'package.json');
     if (!fs.existsSync(pkgPath)) return null;
     const lockOf: Array<['pnpm' | 'yarn' | 'npm', string]> = [['pnpm', 'pnpm-lock.yaml'], ['yarn', 'yarn.lock'], ['npm', 'package-lock.json']];
     const found = lockOf.find(([, f]) => fs.existsSync(path.join(dir, f)));
-    const parts = [fs.readFileSync(pkgPath), found ? fs.readFileSync(path.join(dir, found[1])) : Buffer.from('no-lock'), Buffer.from(extra)];   // extra: node version + scripts policy, so changing either reinstalls
+    const members = this.workspaceManifests(dir).filter((m) => m !== 'package.json').map((m) => fs.readFileSync(path.join(dir, m)));   // a workspace member's dependencies changing means a reinstall
+    const parts = [fs.readFileSync(pkgPath), ...members, found ? fs.readFileSync(path.join(dir, found[1])) : Buffer.from('no-lock'), Buffer.from(extra)];   // extra: node version + scripts policy, so changing either reinstalls
     return { hash: sha256(Buffer.concat(parts)), manager: found?.[0] ?? 'npm', lock: !!found };
   }
 
@@ -39,7 +43,8 @@ export class DependenciesService {
     const fp = this.fingerprint(dir, `node=${nodeVersion}|ignoreScripts=${this.cfg.INSTALL_IGNORE_SCRIPTS}`);
     if (!fp) return { status: 'skipped', reason: 'no package.json' };
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    if (!Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length) return { status: 'skipped', reason: 'no dependencies declared' };
+    const anyDeps = this.workspaceManifests(dir).some((m) => { try { const j = JSON.parse(fs.readFileSync(path.join(dir, m), 'utf8')); return Object.keys({ ...j.dependencies, ...j.devDependencies }).length > 0; } catch { return false; } });
+    if (!anyDeps) return { status: 'skipped', reason: 'no dependencies declared' };   // in a workspace, the root often declares none: its members do
     const nm = path.join(dir, 'node_modules'); const stampFile = path.join(nm, STAMP);
     if (fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8').trim() === fp.hash) return { status: 'up_to_date', manager: fp.manager, nodeVersion, unresolved: await this.unresolved(dir, Object.keys(pkg.dependencies ?? {}), runtime?.env) };
 
@@ -66,8 +71,7 @@ export class DependenciesService {
   async syncAfterChange(dir: string, log: (m: string) => void | Promise<void> = () => {}, runtime?: { version: string; env: NodeJS.ProcessEnv }, signal?: AbortSignal): Promise<{ status: 'installed' | 'skipped'; manager?: string; ms?: number }> {
     if (!this.cfg.INSTALL_DEPS) return { status: 'skipped' };
     const fp = this.fingerprint(dir); if (!fp) return { status: 'skipped' };
-    const nm = path.join(dir, 'node_modules');
-    try { if (fs.lstatSync(nm).isSymbolicLink()) fs.unlinkSync(nm); } catch { /* no node_modules yet */ }
+    unlinkNodeModules(dir);   // the shared (linked) node_modules of the root AND of every workspace member: an install here must not write into the source clone
     const ignore = this.cfg.INSTALL_IGNORE_SCRIPTS ? ['--ignore-scripts'] : [];
     const [bin, args]: [string, string[]] = fp.manager === 'pnpm' ? ['pnpm', ['install', ...ignore]] : fp.manager === 'yarn' ? ['yarn', ['install', ...ignore]] : ['npm', ['install', '--no-audit', '--no-fund', ...ignore]];
     await log(`Dependencies changed: running ${bin} install in the isolated work area (the lockfile will be updated)`);

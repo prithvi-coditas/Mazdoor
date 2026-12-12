@@ -12,7 +12,7 @@ jest.setTimeout(240_000);
 const PG = require.resolve('pg');
 const DB_FILES: Record<string, string> = {
   'package.json': JSON.stringify({ name: 'db-app', version: '1.0.0', scripts: { 'db:migrate': 'node scripts/migrate.js', 'db:seed': 'node scripts/seed.js', test: 'node test/db.test.js' } }),
-  '.env.example': 'DATABASE_URL=postgres://nobody:nothing@localhost:5432/wrong\nPORT=3000\n',
+  '.env.example': 'DATABASE_URL=postgres://nobody:nothing@localhost:5432/wrong\nTEST_DATABASE_URL=postgres://nobody:nothing@localhost:5432/wrong_test\nAPI_PORT=4000\nPORT=3000\nVITE_API_TARGET=http://localhost:4000\nJWT_SECRET=change-me\n',
   '.gitignore': 'node_modules\n.env\n',
   'scripts/db.js': `const { Client } = require(${JSON.stringify(PG)});\nmodule.exports = async (sql) => { const c = new Client({ connectionString: process.env.DATABASE_URL }); await c.connect(); try { return (await c.query(sql)).rows; } finally { await c.end(); } };\n`,
   'scripts/migrate.js': `require('./db')('CREATE TABLE IF NOT EXISTS items (id serial primary key, name text)').then(() => console.log('migrated'), (e) => { console.error(e.message); process.exit(1); });\n`,
@@ -38,6 +38,12 @@ describe('target application environment: database, .env, pnpm, delivery evidenc
     const rep: any = (await t.prisma.executionReport.findUniqueOrThrow({ where: { taskId: task.id } })).data;
     expect(rep.tests.status).toBe('PASSED');                                  // the DB-backed test could only pass with a migrated, seeded, freshly reset database
     expect(t.agent.runs[0].env.DATABASE_URL).toMatch(/\/app_[0-9a-f]{10}$/);   // the agent's own test runs see it too
+    expect(t.agent.runs[0].env.TEST_DATABASE_URL).toMatch(/\/app_[0-9a-f]{10}_test$/);   // a SEPARATE database named *_test (many repos refuse to reset anything else)
+    const dotenv = fs.readFileSync(path.join(f.dir, '.env'), 'utf8');
+    expect(dotenv).toMatch(/^# written by the factory/); expect(dotenv).toMatch(/DATABASE_URL=postgres(ql)?:\/\/.*\/app_[0-9a-f]{10}\n/); expect(dotenv).toMatch(/TEST_DATABASE_URL=.*_test\n/);
+    const apiPort = dotenv.match(/^API_PORT=(\d+)$/m)![1]; expect(['4000', '3000']).not.toContain(apiPort);   // never the factory's own ports
+    expect(dotenv).toContain(`VITE_API_TARGET=http://localhost:${apiPort}`);                               // URLs follow the moved port
+    expect(dotenv).toMatch(/^JWT_SECRET=change-me$/m);                                                      // everything else is copied as is
     const ev = (await t.events(task.id)).map((e) => e.message);
     expect(ev.some((m) => /Database ready via database app_/.test(m) && /db:migrate/.test(m) && /db:seed/.test(m))).toBe(true);
     expect(ev.some((m) => /fresh database for this test run/.test(m))).toBe(true);

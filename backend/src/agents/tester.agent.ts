@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { linkNodeModules } from '../common/workspace';
 import * as path from 'path';
 import { Inject, Injectable } from '@nestjs/common';
 import { AppConfig, CONFIG } from '../config/config';
@@ -137,8 +138,7 @@ export class TesterAgent {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
       const add = await this.git.run(input.repoPath!, ['worktree', 'add', '--detach', dir, input.baseSha!]);
       if (add.code !== 0) return null;
-      const nm = path.join(input.repoPath!, 'node_modules');
-      if (fs.existsSync(nm)) fs.symlinkSync(nm, path.join(dir, 'node_modules'), 'dir');
+      linkNodeModules(input.repoPath!, dir);
       const bin = plan.bin.startsWith(input.worktree) ? path.join(dir, path.relative(input.worktree, plan.bin)) : plan.bin;
       const r = await execFileSafe(bin, plan.args, { cwd: dir, timeoutMs: this.cfg.TEST_TIMEOUT_MS, env, signal: input.signal });
       const out = (r.stdout + '\n' + r.stderr).trim();
